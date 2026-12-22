@@ -54,6 +54,7 @@ convierte a H.264 solo cuando hace falta, usando la placa de video para que no t
 | ⚡ **No convierte al pedo** | Si YouTube ya ofrece H.264 en la resolución máxima, lo baja así: instantáneo y sin pérdida. |
 | 🖥️ **Conversión por placa de video** | NVIDIA, Intel o AMD, con respaldo automático al procesador si la GPU falla. |
 | 🎛️ **Elegís el códec** | H.264 (más compatible para editar) o H.265 (archivos ~25% más chicos). |
+| 🎚️ **Elegís la calidad** | Al pegar el link muestra las disponibles con sus fps, agrupadas como en YouTube. |
 | 📃 **Playlists** | Un video suelto o la lista completa. |
 | 📊 **Progreso real** | Velocidad y tiempo restante, con botón para detener. |
 | 📦 **Todo incluido** | Trae ffmpeg adentro; no hay que instalar nada. |

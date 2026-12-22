@@ -6,6 +6,18 @@ All published versions, newest first. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [semantic versioning](https://semver.org/).
 
+## [1.1.0] — 2026-12-22
+
+- You can now choose the quality: pasting a link lists the ones available, grouped
+  like on YouTube and with their fps (2160p60, 1080p, 720p…).
+- Each one shows its resolution, fps, size and whether it needs converting.
+- For playlists you choose a maximum quality for all the videos.
+- The qualities show up in about 5 seconds instead of 15 (the first time takes longer).
+- While looking up the qualities it shows a loader and holds the download.
+- Fixes the flickering details during a download.
+- Tells you when YouTube is limiting a video to 1080p.
+- If you don't choose, it still downloads the best one.
+
 ## [1.0.2] — 2026-12-22
 
 - Fixes downloads that YouTube was blocking with its bot check. Quality may be limited
@@ -32,6 +44,7 @@ First public release.
 - Real progress with speed, time remaining and a stop button.
 - Auto-update: tells you when a new version is out and installs it by itself.
 
+[1.1.0]: https://github.com/aldomrodriguez/tube-downloader/releases/tag/v1.1.0
 [1.0.2]: https://github.com/aldomrodriguez/tube-downloader/releases/tag/v1.0.2
 [1.0.1]: https://github.com/aldomrodriguez/tube-downloader/releases/tag/v1.0.1
 [1.0.0]: https://github.com/aldomrodriguez/tube-downloader/releases/tag/v1.0.0

@@ -1,9 +1,11 @@
+import copy
 import os
 import sys
 import json
 import re
 import subprocess
 import threading
+import time
 import tkinter.font as tkfont
 from pathlib import Path
 
@@ -18,7 +20,7 @@ import updater
 
 # Single source of truth for the version: build.ps1 copies it into the .exe
 # metadata, and the updater compares it with the latest GitHub release tag.
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.1.0"
 APP_NAME = "TubeDownloader"
 _APPDATA = Path(os.environ.get("APPDATA", str(Path.home())))
 CONFIG_DIR = _APPDATA / APP_NAME
@@ -30,6 +32,22 @@ LEGACY_CONFIG_FILE = _APPDATA / "YouTubeDownloader" / "config.json"
 YOUTUBE_URL_RE = re.compile(
     r"^(https?://)?(www\.)?(youtube\.com|youtu\.be|m\.youtube\.com)/", re.IGNORECASE
 )
+
+# Links that point at one video, so its qualities can be looked up on paste.
+VIDEO_URL_RE = re.compile(r"youtu\.be/|[?&]v=|/(shorts|live|embed)/", re.IGNORECASE)
+
+QUALITY_STEPS = (144, 240, 360, 480, 720, 1080, 1440, 2160, 4320)
+QUALITY_TAGS = {720: "HD", 1080: "HD", 1440: "2K", 2160: "4K", 4320: "8K"}
+PLAYLIST_CAPS = (2160, 1440, 1080, 720, 480, 360)
+BEST_FORMAT = "bv*+ba/b"
+# Stream URLs expire after a few hours; look the video up again well before that.
+PROBE_MAX_AGE = 3600
+
+CACHE_DIR = CONFIG_DIR / "cache"
+CACHE_MAX_AGE = 14 * 24 * 3600
+# YouTube replaces its player every few days, so warming up twice a day is plenty.
+WARMUP_EVERY = 12 * 3600
+WARMUP_URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
 
 # Palette — the "Studio" design direction.
 BG = "#16171b"
@@ -87,6 +105,116 @@ def get_js_runtimes():
     if qjs:
         return {"quickjs": {"path": qjs}}
     return {"deno": {}, "node": {}, "quickjs": {}}
+
+
+def enable_solver_cache():
+    """Keep yt-dlp's digested copy of YouTube's player between videos.
+
+    Digesting it takes QuickJS about 11 s and the result serves every video until
+    YouTube changes player. yt-dlp ships this switched off because it never deletes
+    old entries (5 MB each), so that is done here. It is an internal switch: if a
+    future yt-dlp drops it, lookups just get slow again.
+    """
+    try:
+        from yt_dlp.extractor.youtube.jsc._builtin.ejs import EJSBaseJCP
+        import yt_dlp_ejs
+        # The format belongs to the solver version, so never share it across versions.
+        EJSBaseJCP._CACHE_SECTION = "challenge-solver-" + re.sub(
+            r"[^\w.-]", "_", yt_dlp_ejs.version)
+        EJSBaseJCP._ENABLE_PREPROCESSED_PLAYER_CACHE = True
+    except Exception:
+        return
+    for f in CACHE_DIR.glob("*/*.json"):
+        try:
+            if time.time() - f.stat().st_mtime > CACHE_MAX_AGE:
+                f.unlink()
+        except OSError:
+            pass
+
+
+def is_capped(formats):
+    """True when YouTube only handed out its embedded-player formats.
+
+    Those come with audio included and stop at 1080p; a normal answer always has
+    video-only streams too.
+    """
+    videos = [f for f in formats if f.get("vcodec") not in (None, "none")]
+    return bool(videos) and all(f.get("acodec") not in (None, "none") for f in videos)
+
+
+def quality_step(width, height):
+    """Name a frame size the way YouTube does: 2560x1072 is "1440p", not 1072p.
+
+    Works for vertical and 4:3 videos too, where the short side is what counts.
+    """
+    size = max(min(width, height), max(width, height) * 9 / 16)
+    return min(QUALITY_STEPS, key=lambda s: abs(s - size))
+
+
+def quality_label(step, fps):
+    # YouTube only spells out the frame rate above 30.
+    text = f"{step}p{fps}" if fps > 30 else f"{step}p"
+    return text, QUALITY_TAGS.get(step, "")
+
+
+def group_qualities(formats):
+    """Group formats into YouTube-style entries, best first.
+
+    Returns [(step, fps, [format_id, ...])]. Rates up to 30 share one entry
+    (24, 25 and 30 never coexist as real choices); 50 and 60 get their own.
+    """
+    groups = {}
+    for f in formats:
+        w, h = f.get("width"), f.get("height")
+        if f.get("vcodec") in (None, "none") or not w or not h:
+            continue
+        fps = round(f.get("fps") or 0)
+        key = (quality_step(w, h), fps if fps > 30 else 0)
+        groups.setdefault(key, []).append(f["format_id"])
+    return [(step, fps, ids) for (step, fps), ids in sorted(groups.items(), reverse=True)]
+
+
+def format_for_ids(ids):
+    match = "[format_id~='^(" + "|".join(re.escape(i) for i in ids) + ")$']"
+    # All of these share one size, so separate streams go first: unlike the HLS
+    # ones they report their exact weight.
+    return f"bv{match}+ba/bv*{match}+ba/b{match}"
+
+
+def format_for_cap(step):
+    """Playlist videos differ, so there the choice is a ceiling, not an exact size."""
+    side = -(-step * 16 // 9)
+    limit = f"[width<={side}][height<={side}]"
+    return f"bv*{limit}+ba/b{limit}/{BEST_FORMAT}"
+
+
+def expected_size(info):
+    """Bytes to download, or 0 when any stream doesn't report its size."""
+    sizes = [f.get("filesize") or f.get("filesize_approx") or 0
+             for f in (info.get("requested_formats") or [info])]
+    return sum(sizes) if all(sizes) else 0
+
+
+def size_text(info):
+    """Size to show before downloading. HLS only declares its peak bitrate, so
+    there the honest figure is a ceiling (measured: 288 MB announced, 163 real)."""
+    exact = expected_size(info)
+    if exact:
+        return f"~{format_size(exact)}"
+    peak = (info.get("tbr") or 0) * 125 * (info.get("duration") or 0)
+    return f"hasta {format_size(peak)}" if peak else ""
+
+
+def without_selection(info):
+    """Copy a yt-dlp result minus the format it had picked.
+
+    yt-dlp merges the chosen format into the video's own fields and doesn't clear
+    them when choosing again, so a second choice would inherit sizes and streams.
+    """
+    stale = {"requested_formats", "requested_downloads", "format"}
+    for f in info["formats"]:
+        stale.update(f)
+    return copy.deepcopy({k: v for k, v in info.items() if k not in stale})
 
 
 def setup_font():
@@ -314,6 +442,44 @@ class Ring(ctk.CTkCanvas):
         super().destroy()
 
 
+class Spinner(ctk.CTkCanvas):
+    """Indeterminate loader. It only animates while it is on screen."""
+
+    STEP_MS = 30
+
+    def __init__(self, master, size=46, thickness=5, bg=CARD):
+        super().__init__(master, width=size, height=size, bg=bg,
+                         highlightthickness=0, bd=0)
+        pad = thickness / 2 + 1
+        box = (pad, pad, size - pad, size - pad)
+        self.create_arc(*box, start=0, extent=359.99, style="arc",
+                        outline=RING_TRACK, width=thickness)
+        self._arc = self.create_arc(*box, start=90, extent=-90, style="arc",
+                                    outline=ACCENT, width=thickness)
+        self._angle = 90
+        self._anim = None
+        self.bind("<Map>", lambda e: self._start())
+        self.bind("<Unmap>", lambda e: self._stop())
+
+    def _start(self):
+        if self._anim is None:
+            self._tick()
+
+    def _stop(self):
+        if self._anim is not None:
+            self.after_cancel(self._anim)
+            self._anim = None
+
+    def _tick(self):
+        self._angle = (self._angle - 11) % 360
+        self.itemconfigure(self._arc, start=self._angle)
+        self._anim = self.after(self.STEP_MS, self._tick)
+
+    def destroy(self):
+        self._stop()
+        super().destroy()
+
+
 class DownloaderApp:
     def __init__(self, root):
         self.root = root
@@ -336,6 +502,15 @@ class DownloaderApp:
         self._speed_ema = None
         self._convert_chips = []
         self._final_codec = None
+        self._solver_lock = threading.Lock()
+        self._probe = None          # latest video lookup, see _begin_probe
+        self._quality = None        # chosen option of that lookup; None = best
+        self._playlist_cap = None   # chosen ceiling for playlists; None = best
+        self._last_url = ""
+        self._url_timer = None
+        self._name_suffix = ""
+        self._last_tick = 0.0
+        self._painted_quality = None
 
         self._build_ui()
         self._center()
@@ -411,6 +586,8 @@ class DownloaderApp:
         )
         self.url_entry.pack(fill="x", pady=(6, 0))
         self.url_entry.bind("<Return>", lambda e: self._start_download())
+        for event in ("<KeyRelease>", "<<Paste>>", "<<Cut>>"):
+            self.url_entry.bind(event, lambda e: self._schedule_url_check(), add="+")
         self.url_entry.bind("<FocusIn>", lambda e: self.link_card.configure(border_color=ACCENT))
         self.url_entry.bind("<FocusOut>", lambda e: self.link_card.configure(border_color=CARD_BORDER))
 
@@ -434,6 +611,29 @@ class DownloaderApp:
         ctk.CTkLabel(self.panel_idle,
                      text="Baja la mejor calidad disponible y la deja en MP4\nlista para abrir en Premiere Pro.",
                      font=font(12), text_color=DIM, justify="center").pack(pady=(7, 0))
+
+        # Looking up the qualities
+        self.panel_loading = ctk.CTkFrame(self.main_card, fg_color="transparent")
+        self.spinner = Spinner(self.panel_loading)
+        self.spinner.pack()
+        ctk.CTkLabel(self.panel_loading, text="Buscando las calidades disponibles…",
+                     font=font(14, "bold"), text_color=TEXT).pack(pady=(11, 0))
+        ctk.CTkLabel(self.panel_loading, text="Tarda unos segundos.",
+                     font=font(12), text_color=DIM).pack(pady=(5, 0))
+
+        # Quality picker
+        self.panel_quality = ctk.CTkFrame(self.main_card, fg_color="transparent")
+        self.quality_title = ctk.CTkLabel(self.panel_quality, text="", font=font(13, "bold"),
+                                          text_color=TEXT, anchor="w", height=20)
+        self.quality_title.pack(fill="x")
+        # An empty CTkFrame defaults to 200px, which pushes the buttons off the window.
+        self.quality_grid = ctk.CTkFrame(self.panel_quality, fg_color="transparent",
+                                         height=1)
+        self.quality_grid.pack(fill="both", expand=True, pady=(8, 4))
+        self.quality_detail = ctk.CTkLabel(self.panel_quality, text="", font=font(11),
+                                           text_color=DIM, anchor="w", justify="left",
+                                           height=18)
+        self.quality_detail.pack(fill="x")
 
         # Working (download / convert)
         self.panel_work = ctk.CTkFrame(self.main_card, fg_color="transparent")
@@ -532,6 +732,7 @@ class DownloaderApp:
             right, text="Playlist", font=font(12), text_color=MUTED,
             progress_color=ACCENT, fg_color=RING_TRACK, button_color=DIMMER,
             button_hover_color=MUTED, switch_width=30, switch_height=17,
+            command=self._show_ready,
         )
         self.playlist_switch.pack(side="left")
 
@@ -578,15 +779,25 @@ class DownloaderApp:
         webbrowser.open("https://aldorodriguez.com.ar")
 
     def _hide_panels(self):
-        for p in (self.panel_idle, self.panel_work, self.panel_done, self.panel_error):
+        for p in (self.panel_idle, self.panel_loading, self.panel_quality, self.panel_work,
+                  self.panel_done, self.panel_error):
             p.pack_forget()
 
+    @staticmethod
+    def _set_text(label, text):
+        # CTkLabel repaints even when the text is the same.
+        if label.cget("text") != text:
+            label.configure(text=text)
+
     def _set_chips(self, container, values):
-        for w in container.winfo_children():
-            w.destroy()
-        for v in values:
-            if not v:
-                continue
+        # Reuse the chips on screen: rebuilding them on every progress tick flickers.
+        values = [v for v in values if v]
+        chips = container.winfo_children()
+        for chip in chips[len(values):]:
+            chip.destroy()
+        for chip, v in zip(chips, values):
+            self._set_text(chip.winfo_children()[-1], v)
+        for v in values[len(chips):]:
             chip = ctk.CTkFrame(container, fg_color=CHIP_BG, corner_radius=6)
             chip.pack(side="left", padx=(0, 6))
             ctk.CTkLabel(chip, text=v, font=font(11), text_color=MUTED).pack(
@@ -600,15 +811,106 @@ class DownloaderApp:
                                    hover_color=ACCENT_HOVER, text_color=BG)
         self._set_secondary(enabled=bool(self.last_output_dir))
 
+    def _show_ready(self):
+        """Show what comes before downloading: the quality picker, or the idle card."""
+        if self.is_downloading:
+            return
+        url = self.url_entry.get().strip()
+        probe = self._probe
+        if not YOUTUBE_URL_RE.match(url):
+            self.show_idle()
+        elif self.playlist_switch.get():
+            self._show_picker("Calidad máxima para la playlist", [(None, "Máxima", "")] + [
+                (cap, *quality_label(cap, 0)) for cap in PLAYLIST_CAPS], self._playlist_cap)
+        elif not VIDEO_URL_RE.search(url):
+            self.show_idle()
+        elif not probe or probe["url"] != url or self._probe_expired(probe):
+            self._begin_probe(url)
+            self._show_loading()
+        elif not probe["done"].is_set():
+            self._show_loading()
+        elif probe["error"]:
+            self.show_error(self._humanize(probe["error"]))
+        elif not probe["options"]:
+            self.show_idle()
+        else:
+            self._show_picker(probe["info"].get("title") or "Video", [
+                (o, o["label"], o["tag"]) for o in probe["options"]],
+                self._quality or probe["options"][0])
+
+    def _show_loading(self):
+        """Hold the download until the qualities are in, so there is one to choose."""
+        self._hide_panels()
+        self._chips_key = None
+        self.main_card.configure(fg_color=CARD, border_color=CARD_BORDER)
+        self.panel_loading.pack(expand=True)
+        self.primary_btn.configure(text="Esperá un momento…", state="disabled",
+                                   fg_color=OFF_BG, text_color=OFF_TEXT)
+        self._set_secondary(enabled=bool(self.last_output_dir))
+
+    def _show_picker(self, title, options, selected):
+        if not self.panel_quality.winfo_ismapped():
+            self._hide_panels()
+            self._chips_key = None
+            self.main_card.configure(fg_color=CARD, border_color=CARD_BORDER)
+            self.panel_quality.pack(fill="both", expand=True, padx=16, pady=12)
+        self.quality_title.configure(text=title if len(title) <= 62 else title[:61] + "…")
+        for w in self.quality_grid.winfo_children():
+            w.destroy()
+        self._quality_btns = []
+        for i, (value, label, tag) in enumerate(options):
+            btn = ctk.CTkButton(
+                self.quality_grid, text=f"{label}  {tag}".strip(), font=font(12),
+                width=100, height=27, corner_radius=7, border_width=1,
+                command=lambda v=value: self._pick_quality(v))
+            btn.grid(row=i // 5, column=i % 5, padx=(0, 6), pady=(0, 6))
+            self._quality_btns.append((value, btn))
+        self._paint_quality(selected)
+        self.primary_btn.configure(text="Descargar", state="normal", fg_color=ACCENT,
+                                   hover_color=ACCENT_HOVER, text_color=BG)
+        self._set_secondary(enabled=bool(self.last_output_dir))
+
+    def _paint_quality(self, selected):
+        self._painted_quality = selected
+        for value, btn in self._quality_btns:
+            on = value is selected or value == selected
+            btn.configure(fg_color=ACCENT if on else CHIP_BG,
+                          hover_color=ACCENT_HOVER if on else "#2b2f38",
+                          border_color=ACCENT if on else CHIP_BORDER,
+                          text_color=BG if on else TEXT_SOFT)
+        if not isinstance(selected, dict):
+            detail = ("Cada video baja en su mejor calidad." if selected is None else
+                      f"Cada video baja en su mejor calidad hasta {selected}p.")
+        else:
+            target = CODEC_NAMES[self.codec]
+            detail = " · ".join(x for x in (
+                f"{selected['width']}×{selected['height']}",
+                f"{selected['fps']} fps" if selected["fps"] else "",
+                selected["size"],
+                "H.264, sin convertir" if selected["h264"] else f"se convierte a {target}",
+            ) if x)
+            if selected["capped"]:
+                detail += "\nYouTube limita este video a 1080p por ahora, aunque exista en 4K."
+        self.quality_detail.configure(text=detail)
+
+    def _pick_quality(self, value):
+        if self.is_downloading:
+            return
+        if self.playlist_switch.get():
+            self._playlist_cap = value
+        else:
+            self._quality = value
+        self._paint_quality(value)
+
     def show_working(self, title, name="", sub="", chips=(), percent=0.0):
         if not self.panel_work.winfo_ismapped():
             self._hide_panels()
             self.main_card.configure(fg_color=CARD, border_color=CARD_BORDER)
             self.panel_work.pack(fill="both", expand=True, padx=16, pady=16)
         self.ring.set(percent)
-        self.work_title.configure(text=title)
-        self.work_name.configure(text=name)
-        self.work_sub.configure(text=sub)
+        self._set_text(self.work_title, title)
+        self._set_text(self.work_name, name)
+        self._set_text(self.work_sub, sub)
         key = tuple(chips)
         if key != self._chips_key:
             self._set_chips(self.chips_row, chips)
@@ -684,7 +986,36 @@ class DownloaderApp:
     def _on_primary(self):
         if self.is_downloading:
             return
+        # After a finished download the same link is still there: offer its qualities
+        # again instead of repeating the download that just ended.
+        if self.panel_done.winfo_ismapped() and YOUTUBE_URL_RE.match(
+                self.url_entry.get().strip()):
+            self._show_ready()
+            return
         self._start_download()
+
+    def _must_look_up(self, url):
+        """True while a single video's qualities haven't been shown yet."""
+        if self.playlist_switch.get() or not (
+                YOUTUBE_URL_RE.match(url) and VIDEO_URL_RE.search(url)):
+            return False
+        probe = self._probe
+        return (not probe or probe["url"] != url or bool(probe["error"])
+                or not probe["done"].is_set())
+
+    def _schedule_url_check(self):
+        if self._url_timer:
+            self.root.after_cancel(self._url_timer)
+        self._url_timer = self.root.after(400, self._check_url)
+
+    def _check_url(self):
+        self._url_timer = None
+        url = self.url_entry.get().strip()
+        if self.is_downloading or url == self._last_url:
+            return
+        self._last_url = url
+        self._quality = None
+        self._show_ready()
 
     def _paint_codec(self):
         for key, btn in self.codec_btns.items():
@@ -700,6 +1031,8 @@ class DownloaderApp:
         self.codec = key
         self._paint_codec()
         save_config(self.output_folder, self.codec)
+        if self.panel_quality.winfo_ismapped():
+            self._paint_quality(self._painted_quality)
 
     def _choose_folder(self):
         if self.is_downloading:
@@ -729,6 +1062,14 @@ class DownloaderApp:
                              "Intentar", "Cancelar"):
                 return
 
+        if self._must_look_up(url):
+            self._last_url = url
+            self._quality = None
+            if self._probe and self._probe["error"]:
+                self._probe = None      # "Reintentar": ask YouTube again
+            self._show_ready()
+            return
+
         folder = self.output_folder or str(Path.home() / "Downloads")
         try:
             Path(folder).mkdir(parents=True, exist_ok=True)
@@ -737,6 +1078,13 @@ class DownloaderApp:
             return
 
         save_config(folder, self.codec)
+
+        if self._url_timer:
+            self.root.after_cancel(self._url_timer)
+            self._url_timer = None
+        if url != self._last_url:
+            self._last_url = url
+            self._quality = None
 
         self.is_downloading = True
         self.cancel_requested = False
@@ -747,46 +1095,131 @@ class DownloaderApp:
         self.show_working("Conectando con YouTube", percent=0)
 
         download_playlist = bool(self.playlist_switch.get())
+        choice = self._playlist_cap if download_playlist else self._quality
         thread = threading.Thread(
-            target=self._download_worker, args=(url, folder, download_playlist), daemon=True
+            target=self._download_worker, args=(url, folder, download_playlist, choice),
+            daemon=True
         )
         thread.start()
 
     # ---------------------------------------------------------------- logic
 
-    def _download_worker(self, url, folder, download_playlist):
-        try:
-            ffmpeg_path = get_ffmpeg_path()
-
-            if download_playlist:
-                outtmpl = os.path.join(folder, "%(playlist_title)s", "%(title)s.%(ext)s")
-            else:
-                outtmpl = os.path.join(folder, "%(title)s.%(ext)s")
-
+    @staticmethod
+    def _base_opts():
+        return {
             # Resolution is sorted first so quality is never sacrificed, but among
             # formats of the *same* resolution H.264/AAC wins. That way the common case
             # (YouTube already serves H.264 at the video's max size) needs no transcode
             # at all, and only genuinely VP9/AV1-only sizes (1440p/4K) pay for one.
-            ydl_opts = {
-                "format": "bv*+ba/b",
-                "format_sort": ["res", "fps", "vcodec:h264", "acodec:aac"],
-                "merge_output_format": "mp4",
-                "outtmpl": outtmpl,
-                "ffmpeg_location": ffmpeg_path,
-                "js_runtimes": get_js_runtimes(),
-                # YouTube answers many public videos with "confirm you're not a bot"
-                # on the default clients but not on the embedded player. That one
-                # may top out at 1080p, so it is added to the defaults rather than
-                # replacing them: when they do work, their 4K formats still win.
-                "extractor_args": {
-                    "youtube": {"player_client": ["default", "web_embedded"]}},
-                "noplaylist": not download_playlist,
-                "ignoreerrors": download_playlist,
-                "progress_hooks": [self._progress_hook],
-                "quiet": True,
-                "no_warnings": True,
-                "noprogress": True,
-            }
+            "format": BEST_FORMAT,
+            "format_sort": ["res", "fps", "vcodec:h264", "acodec:aac"],
+            "merge_output_format": "mp4",
+            "ffmpeg_location": get_ffmpeg_path(),
+            "js_runtimes": get_js_runtimes(),
+            # YouTube answers many public videos with "confirm you're not a bot"
+            # on the default clients but not on the embedded player. That one
+            # may top out at 1080p, so it is added to the defaults rather than
+            # replacing them: when they do work, their 4K formats still win.
+            "extractor_args": {
+                "youtube": {"player_client": ["default", "web_embedded"]}},
+            "cachedir": str(CACHE_DIR),
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "noprogress": True,
+        }
+
+    @staticmethod
+    def _probe_expired(probe):
+        return probe["done"].is_set() and (
+            probe["stale"] or time.time() - probe["time"] > PROBE_MAX_AGE)
+
+    def _begin_probe(self, url):
+        """Look a video up in the background; the download later reuses the answer."""
+        probe = {"url": url, "done": threading.Event(), "time": time.time(),
+                 "info": None, "options": [], "error": None, "stale": False}
+        self._probe = probe
+        threading.Thread(target=self._probe_worker, args=(probe,), daemon=True).start()
+        return probe
+
+    def warm_up(self):
+        """Do the slow part of the first lookup while the user is still pasting."""
+        stamp = CACHE_DIR / "warmup"
+
+        def run():
+            try:
+                if time.time() - stamp.stat().st_mtime < WARMUP_EVERY:
+                    return
+            except OSError:
+                pass
+            try:
+                with self._solver_lock, yt_dlp.YoutubeDL(self._base_opts()) as ydl:
+                    ydl.extract_info(WARMUP_URL, download=False)
+                CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                stamp.touch()
+            except Exception:
+                pass    # offline or blocked: the real lookup will report it
+        threading.Thread(target=run, daemon=True).start()
+
+    def _probe_worker(self, probe):
+        try:
+            # Joining a warm-up in progress beats digesting the player twice.
+            with self._solver_lock, yt_dlp.YoutubeDL(self._base_opts()) as ydl:
+                info = ydl.extract_info(probe["url"], download=False)
+            if "entries" not in info:
+                probe["options"] = self._quality_options(info)
+            probe["info"] = info
+        except Exception as e:
+            probe["error"] = str(e) or "Error desconocido."
+        probe["time"] = time.time()
+        probe["done"].set()
+        self.root.after(0, lambda: self._on_probe_done(probe))
+
+    def _on_probe_done(self, probe):
+        # Ignore answers for a link that has been replaced in the meantime.
+        if probe is self._probe and self.panel_loading.winfo_ismapped():
+            self._show_ready()
+
+    def _quality_options(self, info):
+        options = []
+        capped = is_capped(info.get("formats") or [])
+        for step, fps, ids in group_qualities(info.get("formats") or []):
+            selector = format_for_ids(ids)
+            try:
+                # Let yt-dlp choose, so the size and codec shown are the real ones.
+                with yt_dlp.YoutubeDL(dict(self._base_opts(), format=selector)) as ydl:
+                    got = ydl.process_ie_result(without_selection(info), download=False)
+            except Exception:
+                continue
+            label, tag = quality_label(step, fps)
+            options.append({
+                "label": label, "tag": tag, "format": selector,
+                "width": got.get("width"), "height": got.get("height"),
+                "fps": round(got.get("fps") or 0), "size": size_text(got),
+                "capped": capped and not options and step == 1080,
+                "h264": (got.get("vcodec") or "").startswith(("avc1", "h264")),
+            })
+        return options
+
+    def _wait_probe(self, url):
+        """Return the lookup for url, reusing a finished or running one."""
+        probe = self._probe
+        if (not probe or probe["url"] != url or probe["error"]
+                or self._probe_expired(probe)):
+            probe = self._begin_probe(url)
+        while not probe["done"].wait(0.2):
+            if self.cancel_requested:
+                raise DownloadCancelled()
+        if probe["error"]:
+            raise RuntimeError(probe["error"])
+        return probe
+
+    def _download_worker(self, url, folder, download_playlist, choice=None):
+        try:
+            ffmpeg_path = get_ffmpeg_path()
+            ydl_opts = dict(self._base_opts(), noplaylist=not download_playlist,
+                            ignoreerrors=download_playlist,
+                            progress_hooks=[self._progress_hook])
 
             # yt-dlp fetches the video and audio streams as two separate files,
             # each reporting its own 0-100% and its own ETA. Summing the expected
@@ -795,27 +1228,40 @@ class DownloaderApp:
             self._dl_bytes = {}
             self._dl_total = 0
             self._speed_ema = None
-            pre = None
-            if not download_playlist:
+            self._name_suffix = ""
+            info = None
+            if download_playlist:
+                if choice:
+                    ydl_opts["format"] = format_for_cap(choice)
+                    self._name_suffix = f" ({choice}p)"
+            else:
                 self.root.after(0, lambda: self.show_working(
                     "Consultando el video", "Leyendo las calidades disponibles…", "", (), 0))
-                try:
-                    probe_opts = dict(ydl_opts, skip_download=True, progress_hooks=[])
-                    with yt_dlp.YoutubeDL(probe_opts) as probe:
-                        pre = probe.extract_info(url, download=False)
-                    for f in (pre.get("requested_formats") or [pre]):
-                        self._dl_total += f.get("filesize") or f.get("filesize_approx") or 0
-                except Exception:
-                    pre = None
-                    self._dl_total = 0
+                probe = self._wait_probe(url)
+                if "entries" not in probe["info"]:
+                    info = without_selection(probe["info"])
+                    if choice:
+                        ydl_opts["format"] = choice["format"]
+                        # The best quality keeps the plain title. The others are marked:
+                        # yt-dlp skips a name that exists, so a second quality of the
+                        # same video would otherwise never download.
+                        if not probe["options"] or choice["label"] != probe["options"][0]["label"]:
+                            self._name_suffix = f" ({choice['label']})"
 
             if self.cancel_requested:
                 raise DownloadCancelled()
 
+            name = f"%(title)s{self._name_suffix}.%(ext)s"
+            ydl_opts["outtmpl"] = os.path.join(
+                folder, "%(playlist_title)s", name) if download_playlist else \
+                os.path.join(folder, name)
+
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                if pre and "entries" not in pre:
+                if info:
                     # Asking YouTube again would repeat the slow challenge solving.
-                    info = ydl.process_ie_result(pre, download=True)
+                    self._dl_total = expected_size(
+                        ydl.process_ie_result(copy.deepcopy(info), download=False))
+                    info = ydl.process_ie_result(info, download=True)
                 else:
                     info = ydl.extract_info(url, download=True)
 
@@ -834,13 +1280,20 @@ class DownloaderApp:
         except DownloadCancelled:
             self.root.after(0, self._on_cancelled)
         except Exception as e:
-            self.root.after(0, lambda: self._on_error(str(e)))
+            if self._probe:
+                # The stream links may be what failed: get new ones on a retry.
+                self._probe["stale"] = True
+            msg = str(e)
+            self.root.after(0, lambda: self._on_error(msg))
 
     def _summarize(self, entry):
-        name = (entry.get("title") or "Video") + ".mp4"
+        name = (entry.get("title") or "Video") + self._name_suffix + ".mp4"
         h = entry.get("height")
         w = entry.get("width")
         res = f"{w}×{h}" if w and h else (f"{h}p" if h else "")
+        fps = round(entry.get("fps") or 0)
+        if res and fps:
+            res += f" · {fps} fps"
         size = format_size(entry.get("filesize") or entry.get("filesize_approx"))
         codec = getattr(self, "_final_codec", None) or CODEC_NAMES[self.codec]
         return name, [res, f"{codec} · AAC", size]
@@ -1010,6 +1463,13 @@ class DownloaderApp:
         status = d.get("status")
         if status == "downloading":
             self._dl_bytes[d.get("filename") or ""] = d.get("downloaded_bytes") or 0
+            # Fragmented downloads report ~80 times a second, far more than anyone
+            # can read; the ring eases between updates anyway.
+            now = time.monotonic()
+            if now - self._last_tick < 0.25:
+                return
+            self._last_tick = now
+            known = self._dl_total or d.get("total_bytes")
             done = sum(self._dl_bytes.values())
             total = self._dl_total
             if not total:
@@ -1019,6 +1479,9 @@ class DownloaderApp:
                 done = d.get("downloaded_bytes") or 0
 
             percent = (done / total * 100) if total else 0
+            if not known and d.get("fragment_count"):
+                # The estimated size jumps around with every fragment; the count doesn't.
+                percent = (d.get("fragment_index") or 0) / d["fragment_count"] * 100
 
             # Raw per-chunk speed swings wildly; ease it so the readout and the
             # ETA derived from it stay legible.
@@ -1047,7 +1510,7 @@ class DownloaderApp:
             chips = [
                 f"{w}×{h}" if w and h else "",
                 " · ".join(x for x in (vcodec, acodec) if x and x != "NONE"),
-                format_size(total),
+                format_size(total) if known else "",
             ]
             self.root.after(0, lambda: self.show_working(heading, title, sub, chips, percent))
         elif status == "finished":
@@ -1075,7 +1538,7 @@ class DownloaderApp:
 
     def _on_cancelled(self):
         self.is_downloading = False
-        self.show_idle()
+        self._show_ready()
 
     def _humanize(self, msg):
         low = msg.lower()
@@ -1307,6 +1770,8 @@ def main():
     setup_font()
     app = DownloaderApp(root)
     probe_encoder_async(app)
+    enable_solver_cache()
+    app.warm_up()
     # A short delay so the window is up before a possible update dialog.
     root.after(1500, app.check_for_update)
     root.mainloop()

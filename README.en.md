@@ -56,6 +56,7 @@ H.264 only when needed, using your graphics card so it doesn't take long.
 | ⚡ **No needless conversion** | If YouTube already offers H.264 at the video's top resolution, it's downloaded as is: instant and lossless. |
 | 🖥️ **GPU-accelerated conversion** | NVIDIA, Intel or AMD, with automatic fallback to the CPU if the GPU fails. |
 | 🎛️ **Pick your codec** | H.264 (most compatible for editing) or H.265 (files ~25% smaller). |
+| 🎚️ **Pick the quality** | Pasting a link lists the ones available with their fps, grouped like on YouTube. |
 | 📃 **Playlists** | A single video or the whole list. |
 | 📊 **Real progress** | Speed and time remaining, with a stop button. |
 | 📦 **Everything included** | ffmpeg is bundled; nothing to install. |
