@@ -11,6 +11,11 @@ build/
 dist/
 *.spec
 
+# --- Motor de JavaScript ---
+# Lo descarga build.ps1 con version y hash fijos.
+assets/qjs.exe
+assets/qjs.exe.tmp
+
 # --- Diseño ---
 # Maquetas de la interfaz. Utiles para rediseñar, pero no hacen falta para
 # desarrollar ni compilar, asi que quedan fuera del repositorio.

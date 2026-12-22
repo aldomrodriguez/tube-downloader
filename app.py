@@ -18,7 +18,7 @@ import updater
 
 # Single source of truth for the version: build.ps1 copies it into the .exe
 # metadata, and the updater compares it with the latest GitHub release tag.
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 APP_NAME = "TubeDownloader"
 _APPDATA = Path(os.environ.get("APPDATA", str(Path.home())))
 CONFIG_DIR = _APPDATA / APP_NAME
@@ -75,6 +75,18 @@ def get_ffmpeg_path():
         if bundled.exists():
             return str(bundled)
     return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+def get_js_runtimes():
+    """JavaScript engines yt-dlp may use to solve YouTube's challenges.
+
+    Without one, the only client that gets past the "not a bot" check returns no
+    usable formats. The .exe bundles QuickJS; from source, use whatever is installed.
+    """
+    qjs = resource_path("qjs.exe")
+    if qjs:
+        return {"quickjs": {"path": qjs}}
+    return {"deno": {}, "node": {}, "quickjs": {}}
 
 
 def setup_font():
@@ -761,6 +773,13 @@ class DownloaderApp:
                 "merge_output_format": "mp4",
                 "outtmpl": outtmpl,
                 "ffmpeg_location": ffmpeg_path,
+                "js_runtimes": get_js_runtimes(),
+                # YouTube answers many public videos with "confirm you're not a bot"
+                # on the default clients but not on the embedded player. That one
+                # may top out at 1080p, so it is added to the defaults rather than
+                # replacing them: when they do work, their 4K formats still win.
+                "extractor_args": {
+                    "youtube": {"player_client": ["default", "web_embedded"]}},
                 "noplaylist": not download_playlist,
                 "ignoreerrors": download_playlist,
                 "progress_hooks": [self._progress_hook],
@@ -776,6 +795,7 @@ class DownloaderApp:
             self._dl_bytes = {}
             self._dl_total = 0
             self._speed_ema = None
+            pre = None
             if not download_playlist:
                 self.root.after(0, lambda: self.show_working(
                     "Consultando el video", "Leyendo las calidades disponibles…", "", (), 0))
@@ -786,10 +806,18 @@ class DownloaderApp:
                     for f in (pre.get("requested_formats") or [pre]):
                         self._dl_total += f.get("filesize") or f.get("filesize_approx") or 0
                 except Exception:
+                    pre = None
                     self._dl_total = 0
 
+            if self.cancel_requested:
+                raise DownloadCancelled()
+
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=True)
+                if pre and "entries" not in pre:
+                    # Asking YouTube again would repeat the slow challenge solving.
+                    info = ydl.process_ie_result(pre, download=True)
+                else:
+                    info = ydl.extract_info(url, download=True)
 
             entries = info.get("entries") if info and "entries" in info else [info]
             summary = None
@@ -1051,6 +1079,11 @@ class DownloaderApp:
 
     def _humanize(self, msg):
         low = msg.lower()
+        # Must come before "sign in": the full message is "Sign in to confirm
+        # you're not a bot", and the video is neither private nor restricted.
+        if "not a bot" in low:
+            return ("YouTube bloqueó la descarga por un control antibots. "
+                    "Esperá unos minutos y reintentá, o probá con otra conexión.")
         if "private" in low or "sign in" in low:
             return "El video es privado o pide iniciar sesión. Probá con otro enlace."
         if "unavailable" in low or "removed" in low or "not available" in low:

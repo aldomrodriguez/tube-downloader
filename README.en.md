@@ -205,6 +205,9 @@ python -m venv venv
 .\venv\Scripts\python.exe app.py
 ```
 
+yt-dlp needs a JavaScript engine for YouTube. `build.ps1` downloads QuickJS into
+`assets/`; if you have never run it, you need Deno or Node 22+ installed.
+
 ### Publishing a new version
 
 The full process — version number, changelog, build, release and maintenance — is in
@@ -288,6 +291,8 @@ the project adopts the same license.
 
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) — download engine
 - [FFmpeg](https://ffmpeg.org/) — decoding, conversion and muxing
+- [QuickJS-ng](https://github.com/quickjs-ng/quickjs) — JavaScript engine, under the
+  [MIT license](assets/QuickJS-LICENSE.txt)
 - [CustomTkinter](https://github.com/TomSchimansky/CustomTkinter) — interface widgets
 - [Space Grotesk](https://fonts.google.com/specimen/Space+Grotesk) by Florian Karsten,
   under the [SIL Open Font License](assets/SpaceGrotesk-OFL.txt)

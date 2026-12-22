@@ -6,6 +6,15 @@ All published versions, newest first. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
 [semantic versioning](https://semver.org/).
 
+## [1.0.2] — 2026-12-22
+
+- Fixes downloads that YouTube was blocking with its bot check. Quality may be limited
+  to 1080p on the affected videos.
+- Bundles QuickJS, the JavaScript engine yt-dlp needs for YouTube.
+- Looks each video up only once before downloading it.
+- The bot check message no longer says the video is private.
+- yt-dlp updated to 2026.12.12.
+
 ## [1.0.1] — 2026-11-20
 
 - yt-dlp updated to 2026.10.26 to keep up with YouTube changes.
@@ -23,5 +32,6 @@ First public release.
 - Real progress with speed, time remaining and a stop button.
 - Auto-update: tells you when a new version is out and installs it by itself.
 
+[1.0.2]: https://github.com/aldomrodriguez/tube-downloader/releases/tag/v1.0.2
 [1.0.1]: https://github.com/aldomrodriguez/tube-downloader/releases/tag/v1.0.1
 [1.0.0]: https://github.com/aldomrodriguez/tube-downloader/releases/tag/v1.0.0

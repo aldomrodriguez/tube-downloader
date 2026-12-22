@@ -15,13 +15,32 @@ Write-Host "Instalando dependencias..."
 & $venvPython -m pip install -r requirements.txt
 # pip no actualiza lo que ya esta instalado, y yt-dlp es lo unico que tiene que
 # ir siempre al dia: YouTube cambia seguido y una version vieja deja de bajar.
-& $venvPython -m pip install --upgrade yt-dlp
+& $venvPython -m pip install --upgrade "yt-dlp[default]"
 $ytdlp = & $venvPython -c "import yt_dlp.version as v; print(v.__version__)"
 Write-Host "yt-dlp: $ytdlp"
 
 Write-Host "Localizando ffmpeg embebido..."
 $ffmpegPath = & $venvPython -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"
 Write-Host "ffmpeg: $ffmpegPath"
+
+# Motor de JavaScript: yt-dlp lo necesita para resolver los desafios de YouTube.
+# Version y hash fijos; para actualizarlo hay que cambiar los dos.
+$qjsVersion = "v0.18.0"
+$qjsHash = "ff03398d74ea6e6bd3a8e58058f7003225abcac229d7d57775b7aaae812a49c7"
+$qjsPath = "$root\assets\qjs.exe"
+if (-not (Test-Path $qjsPath) -or (Get-FileHash $qjsPath -Algorithm SHA256).Hash -ne $qjsHash) {
+    Write-Host "Descargando QuickJS $qjsVersion..."
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $qjsTmp = "$qjsPath.tmp"
+    Invoke-WebRequest -UseBasicParsing -OutFile $qjsTmp `
+      -Uri "https://github.com/quickjs-ng/quickjs/releases/download/$qjsVersion/qjs-windows-x86_64.exe"
+    if ((Get-FileHash $qjsTmp -Algorithm SHA256).Hash -ne $qjsHash) {
+        Remove-Item $qjsTmp
+        throw "El hash de QuickJS no coincide con el esperado"
+    }
+    Move-Item -Force $qjsTmp $qjsPath
+}
+Write-Host "QuickJS: $qjsPath"
 
 # La version vive solo en app.py (APP_VERSION); aca se copia a los metadatos
 # del exe para que Windows muestre la misma que compara el actualizador.
@@ -40,6 +59,8 @@ $info = $info -replace 'filevers=\([^)]*\)', "filevers=$verTuple" `
 Write-Host "Generando ejecutable con PyInstaller..."
 & $venvPython -m PyInstaller --onefile --windowed --name "TubeDownloader" `
   --add-binary "$ffmpegPath;." `
+  --add-binary "$qjsPath;." `
+  --add-data "$root\assets\QuickJS-LICENSE.txt;." `
   --add-data "$root\assets\SpaceGrotesk.ttf;." `
   --add-data "$root\assets\SpaceGrotesk-OFL.txt;." `
   --collect-data customtkinter `

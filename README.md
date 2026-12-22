@@ -196,6 +196,9 @@ python -m venv venv
 .\venv\Scripts\python.exe app.py
 ```
 
+yt-dlp necesita un motor de JavaScript para YouTube. `build.ps1` descarga QuickJS en
+`assets/`; si nunca lo corriste, hace falta tener instalado Deno o Node 22+.
+
 ### Publicar una versión nueva
 
 El proceso completo —número de versión, CHANGELOG, compilación, release y
@@ -278,6 +281,8 @@ El ejecutable incluye una compilación de FFmpeg hecha con `--enable-gpl
 
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) — motor de descarga
 - [FFmpeg](https://ffmpeg.org/) — decodificación, conversión y mezcla
+- [QuickJS-ng](https://github.com/quickjs-ng/quickjs) — motor de JavaScript, bajo
+  [licencia MIT](assets/QuickJS-LICENSE.txt)
 - [CustomTkinter](https://github.com/TomSchimansky/CustomTkinter) — widgets de la interfaz
 - [Space Grotesk](https://fonts.google.com/specimen/Space+Grotesk) de Florian Karsten,
   bajo [SIL Open Font License](assets/SpaceGrotesk-OFL.txt)
